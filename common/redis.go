@@ -7,13 +7,14 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
-var RDB *redis.Client
+var RDB redis.UniversalClient
 var RedisEnabled = true
 
 func RedisKeyCacheSeconds() int {
@@ -22,22 +23,56 @@ func RedisKeyCacheSeconds() int {
 
 // InitRedisClient This function is called after init()
 func InitRedisClient() (err error) {
-	if os.Getenv("REDIS_CONN_STRING") == "" {
-		RedisEnabled = false
-		SysLog("REDIS_CONN_STRING not set, Redis is not enabled")
-		return nil
-	}
 	if os.Getenv("SYNC_FREQUENCY") == "" {
 		SysLog("SYNC_FREQUENCY not set, use default value 60")
 		SyncFrequency = 60
 	}
-	SysLog("Redis is enabled")
-	opt, err := redis.ParseURL(os.Getenv("REDIS_CONN_STRING"))
-	if err != nil {
-		FatalLog("failed to parse Redis connection string: " + err.Error())
+
+	redisMode := strings.ToLower(strings.TrimSpace(os.Getenv("REDIS_MODE")))
+	if redisMode == "" {
+		redisMode = "standalone"
 	}
-	opt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
-	RDB = redis.NewClient(opt)
+
+	redisConnString := strings.TrimSpace(os.Getenv("REDIS_CONN_STRING"))
+	redisAddrs := parseRedisAddrs(os.Getenv("REDIS_ADDRS"))
+	if redisConnString == "" && len(redisAddrs) == 0 {
+		RedisEnabled = false
+		SysLog("REDIS_CONN_STRING and REDIS_ADDRS not set, Redis is not enabled")
+		return nil
+	}
+
+	var standaloneOpt *redis.Options
+	if redisConnString != "" {
+		standaloneOpt, err = redis.ParseURL(redisConnString)
+		if err != nil {
+			FatalLog("failed to parse Redis connection string: " + err.Error())
+		}
+	}
+
+	if redisMode == "standalone" && len(redisAddrs) == 0 {
+		SysLog("Redis is enabled (standalone)")
+		standaloneOpt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
+		RDB = redis.NewClient(standaloneOpt)
+	} else {
+		if len(redisAddrs) == 0 && standaloneOpt != nil {
+			redisAddrs = []string{standaloneOpt.Addr}
+		}
+
+		username, password := redisCredentials(standaloneOpt)
+		opts := &redis.UniversalOptions{
+			Addrs:    redisAddrs,
+			Username: username,
+			Password: password,
+			DB:       redisDB(standaloneOpt),
+			PoolSize: GetEnvOrDefault("REDIS_POOL_SIZE", 10),
+		}
+		if redisMode == "sentinel" {
+			opts.MasterName = strings.TrimSpace(os.Getenv("REDIS_MASTER_NAME"))
+		}
+
+		SysLog(fmt.Sprintf("Redis is enabled (mode: %s, addrs: %s)", redisMode, strings.Join(redisAddrs, ",")))
+		RDB = redis.NewUniversalClient(opts)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -47,10 +82,50 @@ func InitRedisClient() (err error) {
 		FatalLog("Redis ping test failed: " + err.Error())
 	}
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis connected to %s", opt.Addr))
-		SysLog(fmt.Sprintf("Redis database: %d", opt.DB))
+		SysLog(fmt.Sprintf("Redis connected. Mode: %s", redisMode))
 	}
 	return err
+}
+
+func parseRedisAddrs(addrs string) []string {
+	parts := strings.Split(addrs, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		addr := strings.TrimSpace(part)
+		if addr != "" {
+			result = append(result, addr)
+		}
+	}
+	return result
+}
+
+func redisCredentials(opt *redis.Options) (username string, password string) {
+	if opt != nil {
+		username = opt.Username
+		password = opt.Password
+	}
+	if value := strings.TrimSpace(os.Getenv("REDIS_USERNAME")); value != "" {
+		username = value
+	}
+	if value := strings.TrimSpace(os.Getenv("REDIS_PASSWORD")); value != "" {
+		password = value
+	}
+	return username, password
+}
+
+func redisDB(opt *redis.Options) int {
+	if value := strings.TrimSpace(os.Getenv("REDIS_DB")); value != "" {
+		db, err := strconv.Atoi(value)
+		if err == nil {
+			return db
+		}
+		SysLog("REDIS_DB is invalid, use default value 0")
+		return 0
+	}
+	if opt != nil {
+		return opt.DB
+	}
+	return 0
 }
 
 func ParseRedisOption() *redis.Options {
